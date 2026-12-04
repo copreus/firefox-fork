@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Video Gestures
 // @namespace    https://github.com/copreus/firefox-fork
-// @version      0.5.8
+// @version      0.5.9
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js
-// @description  Floating video toolbar plus a fullscreen gesture player the page can't pause: drag to seek, left side for brightness, right side for volume, double-tap to skip, hold for 2x.
+// @description  Floating video toolbar, auto-resume so only you can pause a video, and a fullscreen gesture player the page can't pause: drag to seek, left side for brightness, right side for volume, double-tap to skip, hold for 2x.
 // @match        *://*/*
 // @grant        none
 // @run-at       document-start
@@ -150,8 +150,125 @@
   try {
     Object.defineProperty(MediaProto, 'pause', {
       configurable: true, writable: true,
-      value: function pause() { if (guarded.has(this)) return; return origPause.apply(this, arguments); },
+      value: function pause() {
+        if (guarded.has(this)) return;
+        if (blockAutoPause(this)) return; // the page tried to pause a playing video and it wasn't you
+        return origPause.apply(this, arguments);
+      },
     });
+  } catch (_) {}
+
+  // ------------------------------------------------------------------ auto-resume (every video)
+  // A playing video only stays paused if YOU paused it: a tap/click on or near the video, a
+  // pause key, or the pause button in the media notification / headset. Anything else (the
+  // site's scripts, scroll/focus/visibility handlers, ad code, the browser itself) is undone:
+  // page calls to pause() are ignored outright, and any pause that still gets through is
+  // resumed the moment it happens, with a fast poll as a backstop.
+  const USER_MS = 800;           // a pause this soon after your input counts as yours
+  const PAUSE_KEYS = new Set([' ', 'Spacebar', 'k', 'K', 'Enter', 'MediaPlayPause', 'MediaPause', 'MediaStop']);
+  const keepPlaying = new WeakMap(); // video -> true while it should keep playing
+  const tracked = new Set();
+  const userStarted = new WeakSet();
+  let lastInput = { t: -1e9, x: 0, y: 0, key: false };
+  let sessionAt = -1e9;          // last pause from the media notification / headset
+  const now = () => performance.now();
+
+  for (const t of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'touchstart', 'touchend']) {
+    W.addEventListener(t, (e) => {
+      if (!e.isTrusted) return;
+      const p = (e.changedTouches && e.changedTouches[0]) || e;
+      lastInput = { t: now(), x: p.clientX, y: p.clientY, key: false };
+    }, true);
+  }
+  W.addEventListener('keydown', (e) => {
+    if (e.isTrusted && PAUSE_KEYS.has(e.key)) lastInput = { t: now(), x: 0, y: 0, key: true };
+  }, true);
+
+  function userPressed(v) {
+    if (now() - sessionAt < USER_MS) return true;
+    if (now() - lastInput.t > USER_MS) return false;
+    if (lastInput.key) return true;
+    try {
+      const r = v.getBoundingClientRect();
+      if (!r.width || !r.height) return true;
+      const pad = 80; // control bars sometimes sit just outside the video
+      return lastInput.x >= r.left - pad && lastInput.x <= r.right + pad && lastInput.y >= r.top - pad && lastInput.y <= r.bottom + pad;
+    } catch (_) { return true; }
+  }
+
+  const ownedByOverlay = (v) => !!overlay && (v === overlay.source || v === overlay.video); // it has its own guard
+
+  // Muted autoplay previews (hover thumbnails, feeds) are left alone unless you started or unmuted them.
+  function eligible(v) {
+    if (!v.isConnected) return false;
+    if (v.muted && !userStarted.has(v)) return false;
+    const f = fsEl();
+    if (f && f.contains(v)) return true;
+    const r = v.getBoundingClientRect();
+    return r.width >= MIN_W && r.height >= MIN_H;
+  }
+
+  function track(v) {
+    if (!eligible(v)) return;
+    keepPlaying.set(v, true);
+    tracked.add(v);
+  }
+
+  const shouldResume = (v) => keepPlaying.get(v) && v.paused && !v.ended && v.isConnected && !ownedByOverlay(v);
+  const resume = (v) => { if (shouldResume(v)) realPlay(v).catch(() => {}); };
+
+  function blockAutoPause(v) {
+    if (!v || v.tagName !== 'VIDEO' || v.paused || ownedByOverlay(v)) return false;
+    if (userPressed(v)) { keepPlaying.set(v, false); return false; }
+    return !!keepPlaying.get(v);
+  }
+
+  const isVideo = (e) => !!e.target && e.target.tagName === 'VIDEO';
+  document.addEventListener('play', (e) => {
+    if (isVideo(e) && now() - Math.max(lastInput.t, sessionAt) < USER_MS) userStarted.add(e.target);
+  }, true);
+  document.addEventListener('playing', (e) => { if (isVideo(e)) track(e.target); }, true);
+  document.addEventListener('volumechange', (e) => { if (isVideo(e) && !e.target.paused) track(e.target); }, true);
+  document.addEventListener('ended', (e) => { if (isVideo(e)) keepPlaying.set(e.target, false); }, true);
+  document.addEventListener('pause', (e) => {
+    if (!isVideo(e)) return;
+    const v = e.target;
+    if (ownedByOverlay(v)) return;
+    if (userPressed(v)) { keepPlaying.set(v, false); return; }
+    resume(v); // straight back on, no delay
+  }, true);
+  setInterval(() => {
+    for (const v of tracked) {
+      if (!v.isConnected) { tracked.delete(v); continue; }
+      resume(v);
+    }
+  }, 150);
+
+  // Pause from the media notification / headset button: no input event reaches the page,
+  // so we take the pause action ourselves (and wrap the site's handler if it sets one).
+  function sessionPause() {
+    sessionAt = now();
+    if (overlay) overlay.pauseByUser();
+    for (const v of document.getElementsByTagName('video')) if (!v.paused) { keepPlaying.set(v, false); realPause(v); }
+  }
+  try {
+    const MSP = W.MediaSession && W.MediaSession.prototype;
+    const origSet = MSP && MSP.setActionHandler;
+    if (origSet) {
+      const wrap = (fn) => function () {
+        sessionAt = now();
+        if (overlay) overlay.pauseByUser();
+        return fn.apply(this, arguments);
+      };
+      Object.defineProperty(MSP, 'setActionHandler', {
+        configurable: true, writable: true,
+        value: function setActionHandler(action, handler) {
+          if (action === 'pause' || action === 'stop') handler = typeof handler === 'function' ? wrap(handler) : sessionPause;
+          return origSet.call(this, action, handler);
+        },
+      });
+      try { origSet.call(navigator.mediaSession, 'pause', sessionPause); } catch (_) {}
+    }
   } catch (_) {}
 
   const DocProto = W.Document.prototype;
@@ -913,9 +1030,7 @@
     // Whatever pauses the video (page code, a site player holding the real pause(), a
     // focus/visibility handler), resume it unless it was the user.
     video.addEventListener('pause', () => {
-      setTimeout(() => {
-        if (overlay && overlay.video === video && !userPaused && video.paused && !video.ended) realPlay(video).catch(() => {});
-      }, 0);
+      if (overlay && overlay.video === video && !userPaused && video.paused && !video.ended) realPlay(video).catch(() => {});
     }, sig);
 
     const sourceMuted = source.muted;
@@ -1215,8 +1330,12 @@
 
     overlay = {
       container, video, source,
+      pauseByUser: pause,
       destroy() {
         ac.abort();
+        // Back on the page: the site's video keeps playing unless you paused in fullscreen.
+        keepPlaying.set(source, !userPaused);
+        if (!userPaused) tracked.add(source);
         reattach.disconnect();
         guarded.delete(video);
         if (direct) {
