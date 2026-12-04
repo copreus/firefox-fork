@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Video Gestures
 // @namespace    https://github.com/copreus/firefox-fork
-// @version      0.5.10
+// @version      0.5.11
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js
 // @description  Floating video toolbar, auto-resume so only you can pause a video, and a fullscreen gesture player the page can't pause: drag to seek, left side for brightness, right side for volume, double-tap to skip, hold for 2x.
 // @match        *://*/*
@@ -267,6 +267,50 @@
   setInterval(sweep, 4);
   const frame = () => { sweep(); requestAnimationFrame(frame); };
   requestAnimationFrame(frame);
+
+  // Other ways a site can stop a video without calling our pause():
+  // playbackRate = 0 freezes it without "pausing" it. Ignore that unless it was you.
+  try {
+    const rateDesc = Object.getOwnPropertyDescriptor(MediaProto, 'playbackRate');
+    if (rateDesc && rateDesc.set) {
+      Object.defineProperty(MediaProto, 'playbackRate', {
+        configurable: true, enumerable: rateDesc.enumerable, get: rateDesc.get,
+        set(val) {
+          if (+val === 0 && this.tagName === 'VIDEO' && keepPlaying.get(this) && !userPressed(this)) return;
+          rateDesc.set.call(this, val);
+        },
+      });
+    }
+  } catch (_) {}
+  // A fresh same-origin <iframe> hands the page an untouched pause() from another window.
+  // Patch that window's pause() too, the moment the page reaches into the frame.
+  const patchedWins = new WeakSet();
+  const ourPause = MediaProto.pause;
+  function patchWin(win) {
+    try {
+      if (!win || patchedWins.has(win)) return;
+      patchedWins.add(win);
+      Object.defineProperty(win.HTMLMediaElement.prototype, 'pause', {
+        configurable: true, writable: true,
+        value: function pause() { return ourPause.apply(this, arguments); },
+      });
+    } catch (_) {}
+  }
+  try {
+    const IP = W.HTMLIFrameElement.prototype;
+    for (const name of ['contentWindow', 'contentDocument']) {
+      const d = Object.getOwnPropertyDescriptor(IP, name);
+      if (!d || !d.get) continue;
+      Object.defineProperty(IP, name, {
+        configurable: true, enumerable: d.enumerable,
+        get() {
+          const r = d.get.call(this);
+          try { patchWin(name === 'contentWindow' ? r : r && r.defaultView); } catch (_) {}
+          return r;
+        },
+      });
+    }
+  } catch (_) {}
 
   // Pause from the media notification / headset button: no input event reaches the page,
   // so we take the pause action ourselves (and wrap the site's handler if it sets one).
@@ -1048,7 +1092,7 @@
 
     let userPaused = false;
     let userTappedPause = false; // only the user's own pause, not a refused play()
-    const play = () => { userPaused = false; userTappedPause = false; return realPlay(video).catch(() => { userPaused = true; }); };
+    const play = () => { userPaused = false; userTappedPause = false; return realPlay(video).catch((e) => { if (e && e.name === 'NotAllowedError') userPaused = true; }); };
     const pause = () => { userPaused = true; userTappedPause = true; realPause(video); };
 
     // Whatever pauses the video (page code, a site player holding the real pause(), a
@@ -1077,7 +1121,7 @@
         if (!overlay || overlay.video !== video) return;
         if (src.kind === 'hls' && !firstFrame) markOwnFailed();
         teardownOverlay();
-        mountOverlay(container, source, { noDirect: true, notice: "Couldn't play the stream in our player", why: why || lastErr });
+        mountOverlay(container, source, { noDirect: true, remount: true, notice: "Couldn't play the stream in our player", why: why || lastErr });
       };
       video.addEventListener('error', () => {
         const e = video.error;
@@ -1143,7 +1187,7 @@
     } else if (opts.notice) {
       play(); // our player gave up; get the site's copy going again
     } else {
-      userPaused = video.paused;
+      userPaused = video.paused && !keepPlaying.get(video); // caught mid site-pause: that wasn't you
     }
 
     // Keep the site's own player from reacting to our touches.
@@ -1176,7 +1220,7 @@
     function showHud() {
       hud.classList.add('show');
       clearTimeout(hudTimer);
-      hudTimer = setTimeout(() => { if (!video.paused) hud.classList.remove('show'); }, HUD_HIDE_MS);
+      hudTimer = setTimeout(() => { if (!userTappedPause) hud.classList.remove('show'); }, HUD_HIDE_MS);
     }
     const hideHud = () => { clearTimeout(hudTimer); hud.classList.remove('show'); };
     const toggleHud = () => (hud.classList.contains('show') ? hideHud() : showHud());
@@ -1198,9 +1242,9 @@
     for (const ev of ['timeupdate', 'play', 'pause', 'durationchange', 'progress', 'ratechange', 'seeked', 'loadedmetadata']) {
       video.addEventListener(ev, render, sig);
     }
-    video.addEventListener('pause', () => { if (userPaused) showHud(); }, sig); // controls pop up for your pause only
+    video.addEventListener('pause', () => { if (userTappedPause) showHud(); }, sig); // controls pop up for your pause only
     render();
-    showHud();
+    if (!opts.remount) showHud();
     if (direct) showBubble(null, 'Loading stream…', { sub: 'tap the tag at the top to use the site\'s player', sticky: true });
     else if (opts.notice) showBubble(null, opts.notice, { sub: opts.why ? `${opts.why} · using the site's player` : "using the site's player", ms: opts.why ? 6000 : 3000 });
 
@@ -1348,7 +1392,7 @@
     const swapCheck = direct ? 0 : setInterval(() => {
       if (!video.isConnected || (video.paused && userPaused)) {
         const next = pickVideo([...container.querySelectorAll('video')].filter((v) => !v.paused));
-        if (next && next !== video) mountOverlay(container, next);
+        if (next && next !== video) mountOverlay(container, next, { remount: true });
       }
     }, 1000);
 
