@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Video Gestures
 // @namespace    https://github.com/copreus/firefox-fork
-// @version      0.5.9
+// @version      0.5.10
 // @require      https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js
 // @description  Floating video toolbar, auto-resume so only you can pause a video, and a fullscreen gesture player the page can't pause: drag to seek, left side for brightness, right side for volume, double-tap to skip, hold for 2x.
 // @match        *://*/*
@@ -217,32 +217,56 @@
   const shouldResume = (v) => keepPlaying.get(v) && v.paused && !v.ended && v.isConnected && !ownedByOverlay(v);
   const resume = (v) => { if (shouldResume(v)) realPlay(v).catch(() => {}); };
 
+  // The site's player may have flipped its own UI to "paused" before calling the pause() we
+  // just ignored. Tell it the video is playing so its pause screen goes away.
+  const tellPlaying = (v) => {
+    for (const t of ['play', 'playing']) { try { v.dispatchEvent(new W.Event(t)); } catch (_) {} }
+  };
+
   function blockAutoPause(v) {
     if (!v || v.tagName !== 'VIDEO' || v.paused || ownedByOverlay(v)) return false;
     if (userPressed(v)) { keepPlaying.set(v, false); return false; }
-    return !!keepPlaying.get(v);
+    if (!keepPlaying.get(v)) return false;
+    queueMicrotask(() => { if (!v.paused) tellPlaying(v); });
+    return true;
   }
 
+  // These listeners sit on the window in the capture phase, added before any page script, so
+  // they run before the site's own listeners and can hide a pause the site never should see.
   const isVideo = (e) => !!e.target && e.target.tagName === 'VIDEO';
-  document.addEventListener('play', (e) => {
+  W.addEventListener('play', (e) => {
     if (isVideo(e) && now() - Math.max(lastInput.t, sessionAt) < USER_MS) userStarted.add(e.target);
   }, true);
-  document.addEventListener('playing', (e) => { if (isVideo(e)) track(e.target); }, true);
-  document.addEventListener('volumechange', (e) => { if (isVideo(e) && !e.target.paused) track(e.target); }, true);
-  document.addEventListener('ended', (e) => { if (isVideo(e)) keepPlaying.set(e.target, false); }, true);
-  document.addEventListener('pause', (e) => {
+  W.addEventListener('playing', (e) => { if (isVideo(e)) track(e.target); }, true);
+  W.addEventListener('volumechange', (e) => { if (isVideo(e) && !e.target.paused) track(e.target); }, true);
+  W.addEventListener('ended', (e) => { if (isVideo(e)) keepPlaying.set(e.target, false); }, true);
+  W.addEventListener('pause', (e) => {
     if (!isVideo(e)) return;
     const v = e.target;
-    if (ownedByOverlay(v)) return;
-    if (userPressed(v)) { keepPlaying.set(v, false); return; }
-    resume(v); // straight back on, no delay
+    if (ownedByOverlay(v)) {
+      // Fullscreen player on the site's own video: hide the pause from the site unless it was you.
+      if (overlay.video === v && overlay.video === overlay.source && !overlay.isUserPaused()) {
+        e.stopImmediatePropagation();
+        if (v.paused && !v.ended) realPlay(v).catch(() => {});
+      }
+      return;
+    }
+    if (userPressed(v)) { keepPlaying.set(v, false); return; } // your pause: the site shows its UI as normal
+    if (!keepPlaying.get(v) || v.ended || !v.isConnected) return;
+    e.stopImmediatePropagation(); // the site never hears about it, so its pause screen never shows
+    realPlay(v).catch(() => {});  // and it's back on in the same instant
   }, true);
-  setInterval(() => {
+
+  // Backstop for anything that slips past the above: check every frame, and every few ms.
+  const sweep = () => {
     for (const v of tracked) {
       if (!v.isConnected) { tracked.delete(v); continue; }
       resume(v);
     }
-  }, 150);
+  };
+  setInterval(sweep, 4);
+  const frame = () => { sweep(); requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
 
   // Pause from the media notification / headset button: no input event reaches the page,
   // so we take the pause action ourselves (and wrap the site's handler if it sets one).
@@ -1174,7 +1198,7 @@
     for (const ev of ['timeupdate', 'play', 'pause', 'durationchange', 'progress', 'ratechange', 'seeked', 'loadedmetadata']) {
       video.addEventListener(ev, render, sig);
     }
-    video.addEventListener('pause', showHud, sig);
+    video.addEventListener('pause', () => { if (userPaused) showHud(); }, sig); // controls pop up for your pause only
     render();
     showHud();
     if (direct) showBubble(null, 'Loading stream…', { sub: 'tap the tag at the top to use the site\'s player', sticky: true });
@@ -1331,6 +1355,7 @@
     overlay = {
       container, video, source,
       pauseByUser: pause,
+      isUserPaused: () => userPaused,
       destroy() {
         ac.abort();
         // Back on the page: the site's video keeps playing unless you paused in fullscreen.
